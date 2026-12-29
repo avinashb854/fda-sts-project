@@ -6,6 +6,13 @@ This repository contains the computational pipeline for analyzing the FDA Advers
 
 Specifically, this research evaluates a novel "Bridge Drug" hypothesis—testing whether a drug's ratio of broad connectivity to local clustering (`degree / (triangles + 1)`) can outperform standard baseline features in predicting severe clinical outcomes.
 
+## How to Run the Pipeline
+To reproduce this research from scratch, execute the files in this exact order:
+1. Download the raw FAERS Quarterly Data Extract, rename it to `raw_fda_data.json`, and place it in the main folder.
+2. Run `clean_fda_data.py` to filter polypharmacy cases and generate `clean_interactions.csv`.
+3. Run `build_clinical_dataset.py` to extract features and generate the `.pt` tensor files.
+4. Open and run `FDA_STS_Final_Pipeline.ipynb` to view the final network analysis and ROC-AUC evaluations.
+
 ## Key Findings
 * **Cohort:** 883 mapped drugs stratified by median report complexity (7.17 co-reported drugs/report).
 * **Regime-Dependent Signal:** The "Bridge" topology signal acts as an effect modifier. In simple regimens (≤ 7.17 drugs), the signal is statistically insignificant compared to a non-linear degree baseline.
