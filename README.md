@@ -11,3 +11,4 @@ Specifically, this research evaluates a novel "Bridge Drug" hypothesis—testing
 * **Regime-Dependent Signal:** The "Bridge" topology signal acts as an effect modifier. In simple regimens (≤ 7.17 drugs), the signal is statistically insignificant compared to a non-linear degree baseline.
 * **High-Polypharmacy Efficacy:** In complex regimens (> 7.17 drugs), the Bridge features significantly improve predictive ROC-AUC (+0.0142 AUC, 22/25 CV wins, p < 0.0001).
 * **Robust to Confounding:** The performance gain survives strict residual covariate control when tested alongside average patient complexity (+0.0127 AUC, p = 2.54e-05), proving the topological signal captures unique network characteristics beyond simple polypharmacy bias.
+* Note: To run this pipeline from scratch, you must download the raw FAERS Quarterly Data Extract from the FDA website, rename it to raw_fda_data.json, and place it in the root directory.
