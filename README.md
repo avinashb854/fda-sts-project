@@ -1,5 +1,5 @@
 # AERS Pharmacovigilance Network Analysis
-[![Python CI](https://github.com/YOUR-USERNAME/YOUR-REPO/actions/workflows/python-app.yml/badge.svg)](https://github.com/YOUR-USERNAME/YOUR-REPO/actions/workflows/python-app.yml)
+[![Python CI](https://github.com/avinashb854/fda-sts-project/actions/workflows/python-app.yml/badge.svg)](https://github.com/avinashb854/fda-sts-project/actions/workflows/python-app.yml) ![GitHub Release](https://img.shields.io/github/v/release/avinashb854/fda-sts-project) ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 **Regeneron STS Research Project**
 
