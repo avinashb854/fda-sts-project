@@ -1,5 +1,9 @@
 import json
 import pandas as pd
+import logging
+
+# Configure basic logging to catch silent data loss
+logging.basicConfig(level=logging.WARNING, format='%(levelname)s: %(message)s')
 
 print("Loading the massive raw_fda_data.json... (This might take a second)")
 
@@ -9,23 +13,26 @@ with open("raw_fda_data.json", "r", encoding="utf-8") as f:
 print("Chewing through nested patient records to find polypharmacy cases...")
 polypharmacy_cases = []
 
-# The FDA stores actual patient reports inside a 'results' list
 for report in data.get("results", []):
     try:
-        # Dig into the nested JSON: report -> patient -> drug array
         drugs = report.get("patient", {}).get("drug", [])
         
-        # Extract the actual chemical names (medicinalproduct)
-        drug_names = [d.get("medicinalproduct") for d in drugs if d.get("medicinalproduct")]
+        # Extract, strip, uppercase, and deduplicate
+        drug_names = set()
+        for d in drugs:
+            name = d.get("medicinalproduct")
+            if name:
+                drug_names.add(name.strip().upper())
         
-        # We only want patients taking 2+ drugs for the interaction graph
-        if len(drug_names) >= 2:
-            # Combine them with a '|' pipe so our graph script can split them easily later
-            polypharmacy_cases.append({"drugs": "|".join(drug_names)})
-    except Exception:
-        pass
+        # Sort for structural consistency
+        sorted_drugs = sorted(list(drug_names))
+        
+        if len(sorted_drugs) >= 2:
+            polypharmacy_cases.append({"drugs": "|".join(sorted_drugs)})
+            
+    except Exception as e:
+        logging.warning(f"Malformed record skipped: {e}")
 
-# Convert our clean python list into a 2D matrix
 df = pd.DataFrame(polypharmacy_cases)
 df.to_csv("clean_interactions.csv", index=False)
 
