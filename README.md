@@ -2,6 +2,8 @@
 [![Python CI](https://github.com/avinashb854/fda-sts-project/actions/workflows/python-app.yml/badge.svg)](https://github.com/avinashb854/fda-sts-project/actions/workflows/python-app.yml) [![GitHub Release](https://img.shields.io/github/v/release/avinashb854/fda-sts-project)](https://github.com/avinashb854/fda-sts-project/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/avinashb854/fda-sts-project/blob/main/LICENSE)
 
 **Regeneron STS Research Project**
+![Bridge Drug Network Topology](bridge_network_overview.png)
+![Polypharmacy Signal Validation](polypharmacy_comparison.png)
 
 ## Overview
 This repository contains a reproducible computational pipeline for analyzing multi-drug co-occurrence reports from the FDA Adverse Event Reporting System (FAERS; transitioned into the FDA Adverse Event Monitoring System, [AEMS](https://www.fda.gov/drugs/surveillance-post-drug-approval-activities/fda-adverse-event-monitoring-system-aems), on March 11, 2026). It models co-reported medications as a topological graph to evaluate whether network structure helps predict severe adverse drug events (ADEs).
