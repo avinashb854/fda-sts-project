@@ -1,4 +1,6 @@
+import ast
 import io
+import json
 import zipfile
 from itertools import combinations
 from pathlib import Path
@@ -8,7 +10,6 @@ import networkx as nx
 import pandas as pd
 import streamlit as st
 
-# Verify this URL matches your exact GitHub Release tag and zip filename
 RELEASE_ZIP_URL = (
     "https://github.com/avinashb854/fda-sts-project/releases/download/"
     "v1.0/v1.0_Data_Artifacts.zip"
@@ -29,17 +30,41 @@ def find_interactions_csv(root: Path) -> Path | None:
 
 
 def parse_drug_list(raw: str) -> list[str]:
-    if "|" in raw:
-        parts = raw.split("|")
-    elif ";" in raw:
-        parts = raw.split(";")
+    s = str(raw).strip()
+    if not s or s.lower() == "nan":
+        return []
+
+    # Handle JSON arrays or Python list/tuple/set strings like "['A', 'B']"
+    if (s.startswith("[") and s.endswith("]")) or (
+        s.startswith("(") and s.endswith(")")
+    ):
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                parsed = loader(s)
+                if isinstance(parsed, (list, tuple, set)):
+                    return sorted(
+                        {str(p).strip().upper() for p in parsed if str(p).strip()}
+                    )
+            except Exception:
+                pass
+        s = s[1:-1]
+
+    # Delimiter fallback (avoid splitting on / or \ because names like CALCIUM\VITAMIN D use \)
+    if "|" in s:
+        parts = s.split("|")
+    elif ";" in s:
+        parts = s.split(";")
+    elif "\t" in s:
+        parts = s.split("\t")
     else:
-        parts = raw.split(",")
-    return sorted({p.strip().upper() for p in parts if p.strip()})
+        parts = s.split(",")
+
+    cleaned = [p.strip().strip("'\"").strip().upper() for p in parts]
+    return sorted({c for c in cleaned if c})
 
 
 @st.cache_data(show_spinner="Loading FAERS drug co-occurrence graph...")
-def load_bridge_data(min_reports: int = 5):
+def load_bridge_data(min_reports: int = 5) -> dict:
     csv_path = find_interactions_csv(Path.cwd())
 
     if csv_path is None:
@@ -55,23 +80,80 @@ def load_bridge_data(min_reports: int = 5):
         csv_path = find_interactions_csv(cache_dir)
 
     if csv_path is None:
-        raise FileNotFoundError(
-            "clean_interactions.csv not found locally or inside v1.0_Data_Artifacts.zip."
-        )
+        return {
+            "metrics_df": None,
+            "error": "clean_interactions.csv not found locally or inside v1.0_Data_Artifacts.zip.",
+            "columns": [],
+            "shape": (0, 0),
+            "sample_df": pd.DataFrame(),
+        }
 
     df = pd.read_csv(csv_path)
-    if "drugs" not in df.columns:
-        raise ValueError(
-            f"Expected a 'drugs' column in clean_interactions.csv, found: {list(df.columns)}"
-        )
+    col_map = {c.strip().lower(): c for c in df.columns}
+    meta = {
+        "columns": list(df.columns),
+        "shape": df.shape,
+        "sample_df": df.head(5),
+    }
+
+    if "drugs" not in col_map:
+        return {
+            "metrics_df": None,
+            "error": f"Expected a 'drugs' column, found: {list(df.columns)}",
+            **meta,
+        }
+
+    drug_col = col_map["drugs"]
+    parsed_series = df[drug_col].dropna().astype(str).map(parse_drug_list)
+    non_empty = [lst for lst in parsed_series if lst]
+    if not non_empty:
+        return {
+            "metrics_df": None,
+            "error": "The 'drugs' column had no parseable drug values.",
+            **meta,
+        }
+
+    multi_frac = sum(len(lst) >= 2 for lst in non_empty) / len(non_empty)
+    id_candidates = [
+        "safetyreportid",
+        "report_id",
+        "case_id",
+        "caseid",
+        "primaryid",
+        "patient_id",
+        "id",
+    ]
+    used_format = "multi_drug_per_row"
+
+    if multi_frac < 0.05:
+        id_col = next((col_map[k] for k in id_candidates if k in col_map), None)
+        if id_col is not None:
+            sub = df.dropna(subset=[id_col, drug_col]).copy()
+            sub["_d"] = sub[drug_col].astype(str).map(parse_drug_list)
+            grouped = sub.groupby(id_col)["_d"].agg(
+                lambda seq: sorted({x for lst in seq for x in lst})
+            )
+            baskets = [b for b in grouped if len(b) >= 2]
+            used_format = f"long_format_grouped_by_{id_col}"
+        else:
+            baskets = [lst for lst in non_empty if len(lst) >= 2]
+    else:
+        baskets = [lst for lst in non_empty if len(lst) >= 2]
+
+    if not baskets:
+        return {
+            "metrics_df": None,
+            "error": (
+                "No multi-drug co-occurrences were found after parsing 'drugs'. "
+                "Check the sample rows below for the exact delimiter or report ID column."
+            ),
+            **meta,
+        }
 
     drug_counts: dict[str, int] = {}
     G = nx.Graph()
 
-    for raw in df["drugs"].dropna().astype(str):
-        drugs = parse_drug_list(raw)
-        if len(drugs) < 2:
-            continue
+    for drugs in baskets:
         for d in drugs:
             drug_counts[d] = drug_counts.get(d, 0) + 1
         for u, v in combinations(drugs, 2):
@@ -80,9 +162,13 @@ def load_bridge_data(min_reports: int = 5):
             else:
                 G.add_edge(u, v, weight=1)
 
-    keep = [d for d, c in drug_counts.items() if c >= min_reports and d in G]
-    H = G.subgraph(keep).copy()
+    effective_min = min_reports
+    keep = [d for d, c in drug_counts.items() if c >= effective_min and d in G]
+    if not keep:
+        effective_min = 1
+        keep = list(G.nodes())
 
+    H = G.subgraph(keep).copy()
     triangles = nx.triangles(H)
     rows = []
     neighbors_map: dict[str, list[dict]] = {}
@@ -114,13 +200,30 @@ def load_bridge_data(min_reports: int = 5):
             for n in nbrs
         ]
 
+    if not rows:
+        return {
+            "metrics_df": None,
+            "error": "Graph ended up empty after filtering.",
+            **meta,
+        }
+
     metrics_df = (
         pd.DataFrame(rows)
         .sort_values("Bridge Score", ascending=False)
         .reset_index(drop=True)
     )
     metrics_df.insert(0, "Rank", metrics_df.index + 1)
-    return metrics_df, H.number_of_nodes(), H.number_of_edges(), neighbors_map
+
+    return {
+        "metrics_df": metrics_df,
+        "n_nodes": H.number_of_nodes(),
+        "n_edges": H.number_of_edges(),
+        "neighbors_map": neighbors_map,
+        "used_format": used_format,
+        "effective_min": effective_min,
+        "error": None,
+        **meta,
+    }
 
 
 st.title("FAERS Bridge Drug Explorer")
@@ -130,14 +233,28 @@ st.caption(
 )
 
 try:
-    metrics_df, n_nodes, n_edges, neighbors_map = load_bridge_data(min_reports=5)
+    result = load_bridge_data(min_reports=5)
 except Exception as exc:
     st.error(f"Could not load dataset: {exc}")
-    st.info(
-        "Check that RELEASE_ZIP_URL matches your GitHub Release asset and that "
-        "clean_interactions.csv has a 'drugs' column."
-    )
     st.stop()
+
+if result["metrics_df"] is None:
+    st.error(result["error"])
+    st.write(f"**Shape:** {result['shape']} | **Columns:** {result['columns']}")
+    if not result["sample_df"].empty:
+        st.dataframe(result["sample_df"], hide_index=True)
+    st.stop()
+
+metrics_df = result["metrics_df"]
+n_nodes = result["n_nodes"]
+n_edges = result["n_edges"]
+neighbors_map = result["neighbors_map"]
+
+if result["effective_min"] < 5:
+    st.warning(
+        f"No drugs met min_reports=5, so the app fell back to "
+        f"min_reports={result['effective_min']}."
+    )
 
 col1, col2, col3 = st.columns(3)
 col1.metric("Mapped Drugs", f"{n_nodes:,}")
@@ -172,7 +289,9 @@ with right:
     st.bar_chart(top15.set_index("Drug")["Bridge Score"])
 
 st.subheader("Full Cohort Rankings")
-search = st.text_input("Filter drugs by name", placeholder="e.g., PEPCID, WELLBUTRIN, VITAMIN D")
+search = st.text_input(
+    "Filter drugs by name", placeholder="e.g., PEPCID, WELLBUTRIN, VITAMIN D"
+)
 filtered = (
     metrics_df[metrics_df["Drug"].str.contains(search.strip().upper(), na=False)]
     if search.strip()
