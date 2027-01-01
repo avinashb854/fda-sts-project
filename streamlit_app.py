@@ -4,7 +4,7 @@ import json
 import zipfile
 from itertools import combinations
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import networkx as nx
 import pandas as pd
@@ -19,14 +19,6 @@ st.set_page_config(
     page_title="FAERS Bridge Drug Explorer",
     layout="wide",
 )
-
-
-def find_interactions_csv(root: Path) -> Path | None:
-    direct = root / "clean_interactions.csv"
-    if direct.exists():
-        return direct
-    matches = list(root.rglob("clean_interactions.csv"))
-    return matches[0] if matches else None
 
 
 def parse_drug_list(raw: str) -> list[str]:
@@ -63,37 +55,49 @@ def parse_drug_list(raw: str) -> list[str]:
     return sorted({c for c in cleaned if c})
 
 
-@st.cache_data(show_spinner="Loading FAERS drug co-occurrence graph...")
+@st.cache_data(show_spinner="Downloading v1.0_Data_Artifacts.zip from GitHub Release...")
 def load_bridge_data(min_reports: int = 5) -> dict:
-    csv_path = find_interactions_csv(Path.cwd())
+    # Always pull from the GitHub Release zip so local test/CI fixtures aren't picked up
+    req = Request(RELEASE_ZIP_URL, headers={"User-Agent": "streamlit-app"})
+    with urlopen(req, timeout=60) as resp:
+        zip_bytes = resp.read()
 
-    if csv_path is None:
-        cache_dir = Path("data_cache")
-        cache_dir.mkdir(exist_ok=True)
-        csv_path = find_interactions_csv(cache_dir)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        matches = [
+            info
+            for info in zf.infolist()
+            if not info.is_dir()
+            and "__MACOSX" not in info.filename
+            and Path(info.filename).name.lower() == "clean_interactions.csv"
+        ]
+        if not matches:
+            zip_files = [info.filename for info in zf.infolist() if not info.is_dir()]
+            return {
+                "metrics_df": None,
+                "error": (
+                    "clean_interactions.csv not found inside v1.0_Data_Artifacts.zip. "
+                    f"Files found: {zip_files}"
+                ),
+                "columns": [],
+                "shape": (0, 0),
+                "sample_df": pd.DataFrame(),
+                "source_info": "not found",
+            }
 
-    if csv_path is None:
-        with urlopen(RELEASE_ZIP_URL, timeout=60) as resp:
-            zip_bytes = resp.read()
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            zf.extractall(cache_dir)
-        csv_path = find_interactions_csv(cache_dir)
+        # If multiple copies exist in the zip, pick the largest one
+        best_member = max(matches, key=lambda info: info.file_size)
+        with zf.open(best_member) as fh:
+            df = pd.read_csv(fh)
 
-    if csv_path is None:
-        return {
-            "metrics_df": None,
-            "error": "clean_interactions.csv not found locally or inside v1.0_Data_Artifacts.zip.",
-            "columns": [],
-            "shape": (0, 0),
-            "sample_df": pd.DataFrame(),
-        }
-
-    df = pd.read_csv(csv_path)
     col_map = {c.strip().lower(): c for c in df.columns}
     meta = {
         "columns": list(df.columns),
         "shape": df.shape,
         "sample_df": df.head(5),
+        "source_info": (
+            f"{best_member.filename} "
+            f"({best_member.file_size:,} bytes, {len(df):,} rows from GitHub Release)"
+        ),
     }
 
     if "drugs" not in col_map:
@@ -240,6 +244,7 @@ except Exception as exc:
 
 if result["metrics_df"] is None:
     st.error(result["error"])
+    st.caption(f"Loaded: {result.get('source_info', 'unknown')}")
     st.write(f"**Shape:** {result['shape']} | **Columns:** {result['columns']}")
     if not result["sample_df"].empty:
         st.dataframe(result["sample_df"], hide_index=True)
@@ -249,6 +254,8 @@ metrics_df = result["metrics_df"]
 n_nodes = result["n_nodes"]
 n_edges = result["n_edges"]
 neighbors_map = result["neighbors_map"]
+
+st.caption(f"Loaded: {result.get('source_info', 'unknown')}")
 
 if result["effective_min"] < 5:
     st.warning(
