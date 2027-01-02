@@ -5,6 +5,7 @@ from itertools import combinations
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import altair as alt
 import networkx as nx
 import numpy as np
 import pandas as pd
@@ -80,7 +81,7 @@ def load_pipeline_data() -> dict:
             f"Expected 'drugs' column in clean_interactions.csv, found: {list(df.columns)}"
         )
 
-    # Exact co-occurrence graph and polypharmacy complexity from Cells 3, 5, and 7
+    # Full co-occurrence graph G and polypharmacy complexity from Cells 3, 5, and 7
     G = nx.Graph()
     drug_complexity_sum: dict[str, int] = {}
     drug_report_count: dict[str, int] = {}
@@ -102,6 +103,9 @@ def load_pipeline_data() -> dict:
         raise RuntimeError(
             f"Drug-name/order mismatch: {len(node_names)} names for {len(X)} feature rows."
         )
+
+    # Induced clinical subgraph H (matches X[:, 0] exactly: 883/883, rho = 1.0000)
+    H = G.subgraph(node_names)
 
     # Exact Bridge Score formula from Cell 3
     deg = X[:, 0].astype(float)
@@ -131,31 +135,30 @@ def load_pipeline_data() -> dict:
         else:
             group = "Complex"
 
-        raw_deg = int(G.degree(name)) if G.has_node(name) else 0
         rows.append(
             {
                 "Drug": name,
-                "Bridge Score": round(float(bridge_score[idx]), 4),
-                "Degree (X[:, 0])": round(float(deg[idx]), 4),
-                "Triangles (X[:, 3])": round(float(tri[idx]), 4),
-                "Raw Graph Degree": raw_deg,
+                "Bridge Score": float(bridge_score[idx]),
+                "Degree (H)": int(round(deg[idx])),
+                "Triangles (H)": int(round(tri[idx])),
+                "Full Graph Degree": int(G.degree(name)) if G.has_node(name) else 0,
                 "Reports": int(drug_report_count.get(name, 0)),
                 "Avg Report Size": round(float(comp), 2) if not np.isnan(comp) else None,
                 "Polypharmacy Group": group,
             }
         )
 
-        if G.has_node(name):
+        if H.has_node(name):
             nbrs = sorted(
-                G.neighbors(name),
-                key=lambda n: G[name][n]["weight"],
+                H.neighbors(name),
+                key=lambda n: H[name][n]["weight"],
                 reverse=True,
             )[:15]
             neighbors_map[name] = [
                 {
                     "Co-Reported Drug": n,
-                    "Shared Reports": int(G[name][n]["weight"]),
-                    "Neighbor Degree": int(G.degree(n)),
+                    "Shared Reports": int(H[name][n]["weight"]),
+                    "Neighbor Degree (H)": int(H.degree(n)),
                 }
                 for n in nbrs
             ]
@@ -164,7 +167,10 @@ def load_pipeline_data() -> dict:
 
     metrics_df = (
         pd.DataFrame(rows)
-        .sort_values("Bridge Score", ascending=False)
+        .sort_values(
+            by=["Bridge Score", "Degree (H)", "Drug"],
+            ascending=[False, False, True],
+        )
         .reset_index(drop=True)
     )
     metrics_df.insert(0, "Rank", metrics_df.index + 1)
@@ -172,8 +178,12 @@ def load_pipeline_data() -> dict:
     return {
         "metrics_df": metrics_df,
         "neighbors_map": neighbors_map,
-        "graph_nodes": int(G.number_of_nodes()),
-        "graph_edges": int(G.number_of_edges()),
+        "full_nodes": int(G.number_of_nodes()),
+        "full_edges": int(G.number_of_edges()),
+        "full_components": int(nx.number_connected_components(G)),
+        "sub_nodes": int(H.number_of_nodes()),
+        "sub_edges": int(H.number_of_edges()),
+        "sub_components": int(nx.number_connected_components(H)),
         "median_comp": median_comp,
         "source_info": (
             f"{csv_member.filename} ({csv_member.file_size:,} bytes, {len(df):,} rows) | "
@@ -185,7 +195,7 @@ def load_pipeline_data() -> dict:
 st.title("FAERS Bridge Drug Explorer")
 st.caption(
     "Interactive explorer matching the Regeneron STS notebook pipeline "
-    "(Bridge Score = X[:, 0] / (clip(X[:, 3], 0) + 1)). "
+    "(Bridge Score = degree / (triangles + 1) on the 883-drug clinical subgraph H). "
     "Research use only; observational FAERS reports do not establish causation."
 )
 
@@ -199,75 +209,122 @@ metrics_df = data["metrics_df"]
 neighbors_map = data["neighbors_map"]
 n_ranked = len(metrics_df)
 
-st.caption(f"Loaded: {data['source_info']}")
+st.caption(
+    f"Loaded: {data['source_info']} | "
+    f"Full raw graph G: {data['full_nodes']:,} nodes, {data['full_edges']:,} edges, "
+    f"{data['full_components']} components"
+)
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Ranked Drugs", f"{n_ranked:,}")
-c2.metric("Full Graph Nodes", f"{data['graph_nodes']:,}")
-c3.metric("Co-Occurrence Edges", f"{data['graph_edges']:,}")
+c1.metric("Clinical Subgraph Nodes (H)", f"{data['sub_nodes']:,}")
+c2.metric("Subgraph Edges (H)", f"{data['sub_edges']:,}")
+c3.metric("Connected Components (H)", f"{data['sub_components']}")
 c4.metric("Median Avg Report Size", f"{data['median_comp']:.2f} drugs")
 
 st.divider()
 
-drug_list = metrics_df["Drug"].tolist()
+scope = st.radio(
+    "Scope",
+    options=[
+        "All (883 drugs)",
+        "Complex (> median, High Polypharmacy)",
+        "Simple (≤ median, Low Polypharmacy)",
+    ],
+    horizontal=True,
+)
+if scope.startswith("Complex"):
+    scope_df = metrics_df[metrics_df["Polypharmacy Group"] == "Complex"].copy()
+elif scope.startswith("Simple"):
+    scope_df = metrics_df[metrics_df["Polypharmacy Group"] == "Simple"].copy()
+else:
+    scope_df = metrics_df.copy()
+
+drug_list = scope_df["Drug"].tolist()
 selected = st.selectbox("Search or select a drug", options=drug_list, index=0)
 row = metrics_df.loc[metrics_df["Drug"] == selected].iloc[0]
 
 st.subheader(selected)
 m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Bridge Rank", f"#{int(row['Rank'])} / {n_ranked:,}")
+m1.metric("Overall Bridge Rank", f"#{int(row['Rank'])} / {n_ranked:,}")
 m2.metric("Bridge Score", f"{row['Bridge Score']:.4f}")
-m3.metric("Degree (X[:, 0])", f"{row['Degree (X[:, 0])']:.4f}")
-m4.metric("Triangles (clip X[:, 3])", f"{row['Triangles (X[:, 3])']:.4f}")
+m3.metric("Degree (H)", f"{int(row['Degree (H)'])}")
+m4.metric("Triangles (H)", f"{int(row['Triangles (H)'])}")
 avg_sz = f"{row['Avg Report Size']:.2f}" if pd.notna(row["Avg Report Size"]) else "N/A"
 m5.metric("Polypharmacy Group", f"{row['Polypharmacy Group']} ({avg_sz})")
 
-left, right = st.columns(2)
+left, right = st.columns([1, 1.35])
 with left:
-    st.markdown("**Top Co-Reported Drugs (Full Graph)**")
+    st.markdown("**Top Co-Reported Drugs (Subgraph H)**")
     nbr_df = pd.DataFrame(neighbors_map.get(selected, []))
     if not nbr_df.empty:
         st.dataframe(nbr_df, hide_index=True, width="stretch")
     else:
-        st.write("No co-reported neighbors found.")
+        st.write("No co-reported clinical-cohort neighbors found.")
 
 with right:
-    st.markdown("**Top 15 Bridge Drugs (`X[:, 0] / (clip(X[:, 3], 0) + 1)`)**")
-    top15 = metrics_df.head(15)
-    st.bar_chart(
-        top15,
-        x="Drug",
-        y="Bridge Score",
-        horizontal=True,
-        sort="-Bridge Score",
-        height=440,
-        alt="Top 15 bridge drugs ranked by Bridge Score",
+    top_label = scope.split(" (")[0]
+    st.markdown(f"**Top 15 Bridge Drugs — {top_label}**")
+    top15 = scope_df.head(15).copy()
+    chart = (
+        alt.Chart(top15)
+        .mark_bar()
+        .encode(
+            x=alt.X("Bridge Score:Q", title="Bridge Score (degree / (triangles + 1))"),
+            y=alt.Y(
+                "Drug:N",
+                sort=top15["Drug"].tolist(),
+                title=None,
+                axis=alt.Axis(labelLimit=320),
+            ),
+            tooltip=[
+                "Rank:Q",
+                "Drug:N",
+                alt.Tooltip("Bridge Score:Q", format=".4f"),
+                "Degree (H):Q",
+                "Triangles (H):Q",
+                alt.Tooltip("Avg Report Size:Q", format=".2f"),
+                "Polypharmacy Group:N",
+            ],
+        )
+        .properties(height=450)
     )
+    st.altair_chart(chart, width="stretch")
 
 st.subheader("Full Cohort Rankings")
-f1, f2 = st.columns([3, 1])
-with f1:
-    search = st.text_input(
-        "Filter drugs by name",
-        placeholder="e.g., PEPCID, WELLBUTRIN, CALCIUM, TAMIFLU",
-    )
-with f2:
-    group_filter = st.selectbox(
-        "Polypharmacy group",
-        options=["All", "Simple", "Complex"],
-        index=0,
-    )
+search = st.text_input(
+    "Filter drugs by name (across selected scope)",
+    placeholder="e.g., PEPCID, WELLBUTRIN, CALCIUM, OSELTAMIVIR",
+)
 
-filtered = metrics_df
-if group_filter != "All":
-    filtered = filtered[filtered["Polypharmacy Group"] == group_filter]
+filtered = scope_df
 if search.strip():
     filtered = filtered[
         filtered["Drug"].str.contains(search.strip().upper(), na=False, regex=False)
     ]
 
-st.dataframe(filtered, hide_index=True, width="stretch")
+display_cols = [
+    "Rank",
+    "Drug",
+    "Bridge Score",
+    "Degree (H)",
+    "Triangles (H)",
+    "Full Graph Degree",
+    "Reports",
+    "Avg Report Size",
+    "Polypharmacy Group",
+]
+st.dataframe(
+    filtered[display_cols],
+    hide_index=True,
+    width="stretch",
+    column_config={
+        "Bridge Score": st.column_config.NumberColumn(format="%.4f"),
+        "Avg Report Size": st.column_config.NumberColumn(format="%.2f"),
+    },
+)
 
 st.caption(
+    "Note: Raw FAERS drug names are not yet collapsed across brand/generic or salt forms "
+    "(e.g., ELIGARD / LEUPROLIDE ACETATE, OSELTAMIVIR / OSELTAMIVIR PHOSPHATE). "
     "Source code and methodology: https://github.com/avinashb854/fda-sts-project"
 )
