@@ -1,4 +1,3 @@
-import ast
 import io
 import json
 import zipfile
@@ -7,8 +6,20 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import networkx as nx
+import numpy as np
 import pandas as pd
 import streamlit as st
+
+try:
+    import torch
+except ImportError:
+    st.set_page_config(page_title="FAERS Bridge Drug Explorer", layout="wide")
+    st.error(
+        "PyTorch (`torch`) is missing from this app's environment. "
+        "Add `torch>=2.0` to your `app/requirements.txt` (or deploy from the root "
+        "`requirements.txt`), commit, and reboot the app."
+    )
+    st.stop()
 
 RELEASE_ZIP_URL = (
     "https://github.com/avinashb854/fda-sts-project/releases/download/"
@@ -21,195 +32,135 @@ st.set_page_config(
 )
 
 
-def parse_drug_list(raw: str) -> list[str]:
-    s = str(raw).strip()
-    if not s or s.lower() == "nan":
-        return []
-
-    # Handle JSON arrays or Python list/tuple/set strings like "['A', 'B']"
-    if (s.startswith("[") and s.endswith("]")) or (
-        s.startswith("(") and s.endswith(")")
-    ):
-        for loader in (json.loads, ast.literal_eval):
-            try:
-                parsed = loader(s)
-                if isinstance(parsed, (list, tuple, set)):
-                    return sorted(
-                        {str(p).strip().upper() for p in parsed if str(p).strip()}
-                    )
-            except Exception:
-                pass
-        s = s[1:-1]
-
-    # Delimiter fallback (avoid splitting on / or \ because names like CALCIUM\VITAMIN D use \)
-    if "|" in s:
-        parts = s.split("|")
-    elif ";" in s:
-        parts = s.split(";")
-    elif "\t" in s:
-        parts = s.split("\t")
-    else:
-        parts = s.split(",")
-
-    cleaned = [p.strip().strip("'\"").strip().upper() for p in parts]
-    return sorted({c for c in cleaned if c})
+def pick_zip_member(zf: zipfile.ZipFile, filename: str) -> zipfile.ZipInfo | None:
+    target = filename.lower()
+    matches = [
+        info
+        for info in zf.infolist()
+        if not info.is_dir()
+        and "__MACOSX" not in info.filename
+        and Path(info.filename).name.lower() == target
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda info: info.file_size)
 
 
 @st.cache_data(show_spinner="Downloading v1.0_Data_Artifacts.zip from GitHub Release...")
-def load_bridge_data(min_reports: int = 5) -> dict:
-    # Always pull from the GitHub Release zip so local test/CI fixtures aren't picked up
+def load_pipeline_data() -> dict:
     req = Request(RELEASE_ZIP_URL, headers={"User-Agent": "streamlit-app"})
     with urlopen(req, timeout=60) as resp:
         zip_bytes = resp.read()
 
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        matches = [
-            info
-            for info in zf.infolist()
-            if not info.is_dir()
-            and "__MACOSX" not in info.filename
-            and Path(info.filename).name.lower() == "clean_interactions.csv"
-        ]
-        if not matches:
-            zip_files = [info.filename for info in zf.infolist() if not info.is_dir()]
-            return {
-                "metrics_df": None,
-                "error": (
-                    "clean_interactions.csv not found inside v1.0_Data_Artifacts.zip. "
-                    f"Files found: {zip_files}"
-                ),
-                "columns": [],
-                "shape": (0, 0),
-                "sample_df": pd.DataFrame(),
-                "source_info": "not found",
-            }
+        csv_member = pick_zip_member(zf, "clean_interactions.csv")
+        feat_member = pick_zip_member(zf, "clinical_features_v2.pt")
+        names_member = pick_zip_member(zf, "clinical_drug_names.json")
 
-        # If multiple copies exist in the zip, pick the largest one
-        best_member = max(matches, key=lambda info: info.file_size)
-        with zf.open(best_member) as fh:
+        if csv_member is None:
+            raise FileNotFoundError("clean_interactions.csv not found in v1.0_Data_Artifacts.zip.")
+        if feat_member is None:
+            raise FileNotFoundError("clinical_features_v2.pt not found in v1.0_Data_Artifacts.zip.")
+
+        with zf.open(csv_member) as fh:
             df = pd.read_csv(fh)
+        with zf.open(feat_member) as fh:
+            x_bytes = fh.read()
+        X = torch.load(io.BytesIO(x_bytes), map_location="cpu", weights_only=True).numpy()
 
-    col_map = {c.strip().lower(): c for c in df.columns}
-    meta = {
-        "columns": list(df.columns),
-        "shape": df.shape,
-        "sample_df": df.head(5),
-        "source_info": (
-            f"{best_member.filename} "
-            f"({best_member.file_size:,} bytes, {len(df):,} rows from GitHub Release)"
-        ),
-    }
+        names_info = "fallback (sorted G nodes)"
+        raw_names = None
+        if names_member is not None:
+            with zf.open(names_member) as fh:
+                raw_names = json.loads(fh.read().decode("utf-8"))
+            names_info = f"{len(raw_names):,} names"
 
-    if "drugs" not in col_map:
-        return {
-            "metrics_df": None,
-            "error": f"Expected a 'drugs' column, found: {list(df.columns)}",
-            **meta,
-        }
+    if "drugs" not in df.columns:
+        raise ValueError(
+            f"Expected 'drugs' column in clean_interactions.csv, found: {list(df.columns)}"
+        )
 
-    drug_col = col_map["drugs"]
-    parsed_series = df[drug_col].dropna().astype(str).map(parse_drug_list)
-    non_empty = [lst for lst in parsed_series if lst]
-    if not non_empty:
-        return {
-            "metrics_df": None,
-            "error": "The 'drugs' column had no parseable drug values.",
-            **meta,
-        }
-
-    multi_frac = sum(len(lst) >= 2 for lst in non_empty) / len(non_empty)
-    id_candidates = [
-        "safetyreportid",
-        "report_id",
-        "case_id",
-        "caseid",
-        "primaryid",
-        "patient_id",
-        "id",
-    ]
-    used_format = "multi_drug_per_row"
-
-    if multi_frac < 0.05:
-        id_col = next((col_map[k] for k in id_candidates if k in col_map), None)
-        if id_col is not None:
-            sub = df.dropna(subset=[id_col, drug_col]).copy()
-            sub["_d"] = sub[drug_col].astype(str).map(parse_drug_list)
-            grouped = sub.groupby(id_col)["_d"].agg(
-                lambda seq: sorted({x for lst in seq for x in lst})
-            )
-            baskets = [b for b in grouped if len(b) >= 2]
-            used_format = f"long_format_grouped_by_{id_col}"
-        else:
-            baskets = [lst for lst in non_empty if len(lst) >= 2]
-    else:
-        baskets = [lst for lst in non_empty if len(lst) >= 2]
-
-    if not baskets:
-        return {
-            "metrics_df": None,
-            "error": (
-                "No multi-drug co-occurrences were found after parsing 'drugs'. "
-                "Check the sample rows below for the exact delimiter or report ID column."
-            ),
-            **meta,
-        }
-
-    drug_counts: dict[str, int] = {}
+    # Exact co-occurrence graph and polypharmacy complexity from Cells 3, 5, and 7
     G = nx.Graph()
+    drug_complexity_sum: dict[str, int] = {}
+    drug_report_count: dict[str, int] = {}
 
-    for drugs in baskets:
-        for d in drugs:
-            drug_counts[d] = drug_counts.get(d, 0) + 1
-        for u, v in combinations(drugs, 2):
-            if G.has_edge(u, v):
-                G[u][v]["weight"] += 1
+    for raw in df["drugs"].dropna().astype(str):
+        drugs = sorted({d.strip().upper() for d in raw.split("|") if d.strip()})
+        report_size = len(drugs)
+        for drug in drugs:
+            drug_complexity_sum[drug] = drug_complexity_sum.get(drug, 0) + report_size
+            drug_report_count[drug] = drug_report_count.get(drug, 0) + 1
+        for drug_a, drug_b in combinations(drugs, 2):
+            if G.has_edge(drug_a, drug_b):
+                G[drug_a][drug_b]["weight"] += 1
             else:
-                G.add_edge(u, v, weight=1)
+                G.add_edge(drug_a, drug_b, weight=1)
 
-    effective_min = min_reports
-    keep = [d for d, c in drug_counts.items() if c >= effective_min and d in G]
-    if not keep:
-        effective_min = 1
-        keep = list(G.nodes())
+    node_names = raw_names if raw_names is not None else sorted(d for d in G.nodes() if d)
+    if len(node_names) != len(X):
+        raise RuntimeError(
+            f"Drug-name/order mismatch: {len(node_names)} names for {len(X)} feature rows."
+        )
 
-    H = G.subgraph(keep).copy()
-    triangles = nx.triangles(H)
+    # Exact Bridge Score formula from Cell 3
+    deg = X[:, 0].astype(float)
+    tri = np.clip(X[:, 3].astype(float), 0, None)
+    bridge_score = deg / (tri + 1.0)
+
+    # Exact polypharmacy complexity split from Cells 5 and 7
+    avg_complexity = np.array(
+        [
+            (drug_complexity_sum[n] / drug_report_count[n])
+            if n in drug_complexity_sum and drug_report_count[n] > 0
+            else np.nan
+            for n in node_names
+        ],
+        dtype=float,
+    )
+    median_comp = float(np.nanmedian(avg_complexity))
+
     rows = []
     neighbors_map: dict[str, list[dict]] = {}
+    for idx, name in enumerate(node_names):
+        comp = avg_complexity[idx]
+        if np.isnan(comp):
+            group = "Unknown"
+        elif comp <= median_comp:
+            group = "Simple"
+        else:
+            group = "Complex"
 
-    for node in H.nodes():
-        deg = H.degree(node)
-        tri = triangles[node]
-        score = deg / (tri + 1)
+        raw_deg = int(G.degree(name)) if G.has_node(name) else 0
         rows.append(
             {
-                "Drug": node,
-                "Bridge Score": round(score, 4),
-                "Degree": deg,
-                "Triangles": tri,
-                "Reports": drug_counts.get(node, 0),
+                "Drug": name,
+                "Bridge Score": round(float(bridge_score[idx]), 4),
+                "Degree (X[:, 0])": round(float(deg[idx]), 4),
+                "Triangles (X[:, 3])": round(float(tri[idx]), 4),
+                "Raw Graph Degree": raw_deg,
+                "Reports": int(drug_report_count.get(name, 0)),
+                "Avg Report Size": round(float(comp), 2) if not np.isnan(comp) else None,
+                "Polypharmacy Group": group,
             }
         )
-        nbrs = sorted(
-            H.neighbors(node),
-            key=lambda n: H[node][n]["weight"],
-            reverse=True,
-        )[:15]
-        neighbors_map[node] = [
-            {
-                "Co-Reported Drug": n,
-                "Shared Reports": H[node][n]["weight"],
-                "Neighbor Degree": H.degree(n),
-            }
-            for n in nbrs
-        ]
 
-    if not rows:
-        return {
-            "metrics_df": None,
-            "error": "Graph ended up empty after filtering.",
-            **meta,
-        }
+        if G.has_node(name):
+            nbrs = sorted(
+                G.neighbors(name),
+                key=lambda n: G[name][n]["weight"],
+                reverse=True,
+            )[:15]
+            neighbors_map[name] = [
+                {
+                    "Co-Reported Drug": n,
+                    "Shared Reports": int(G[name][n]["weight"]),
+                    "Neighbor Degree": int(G.degree(n)),
+                }
+                for n in nbrs
+            ]
+        else:
+            neighbors_map[name] = []
 
     metrics_df = (
         pd.DataFrame(rows)
@@ -220,53 +171,41 @@ def load_bridge_data(min_reports: int = 5) -> dict:
 
     return {
         "metrics_df": metrics_df,
-        "n_nodes": H.number_of_nodes(),
-        "n_edges": H.number_of_edges(),
         "neighbors_map": neighbors_map,
-        "used_format": used_format,
-        "effective_min": effective_min,
-        "error": None,
-        **meta,
+        "graph_nodes": int(G.number_of_nodes()),
+        "graph_edges": int(G.number_of_edges()),
+        "median_comp": median_comp,
+        "source_info": (
+            f"{csv_member.filename} ({csv_member.file_size:,} bytes, {len(df):,} rows) | "
+            f"{feat_member.filename} {tuple(X.shape)} | {names_info}"
+        ),
     }
 
 
 st.title("FAERS Bridge Drug Explorer")
 st.caption(
-    "Interactive explorer for the Regeneron STS pharmacovigilance network pipeline. "
+    "Interactive explorer matching the Regeneron STS notebook pipeline "
+    "(Bridge Score = X[:, 0] / (clip(X[:, 3], 0) + 1)). "
     "Research use only; observational FAERS reports do not establish causation."
 )
 
 try:
-    result = load_bridge_data(min_reports=5)
+    data = load_pipeline_data()
 except Exception as exc:
     st.error(f"Could not load dataset: {exc}")
     st.stop()
 
-if result["metrics_df"] is None:
-    st.error(result["error"])
-    st.caption(f"Loaded: {result.get('source_info', 'unknown')}")
-    st.write(f"**Shape:** {result['shape']} | **Columns:** {result['columns']}")
-    if not result["sample_df"].empty:
-        st.dataframe(result["sample_df"], hide_index=True)
-    st.stop()
+metrics_df = data["metrics_df"]
+neighbors_map = data["neighbors_map"]
+n_ranked = len(metrics_df)
 
-metrics_df = result["metrics_df"]
-n_nodes = result["n_nodes"]
-n_edges = result["n_edges"]
-neighbors_map = result["neighbors_map"]
+st.caption(f"Loaded: {data['source_info']}")
 
-st.caption(f"Loaded: {result.get('source_info', 'unknown')}")
-
-if result["effective_min"] < 5:
-    st.warning(
-        f"No drugs met min_reports=5, so the app fell back to "
-        f"min_reports={result['effective_min']}."
-    )
-
-col1, col2, col3 = st.columns(3)
-col1.metric("Mapped Drugs", f"{n_nodes:,}")
-col2.metric("Co-Occurrence Edges", f"{n_edges:,}")
-col3.metric("Top Bridge Score", f"{metrics_df['Bridge Score'].iloc[0]:.2f}")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Ranked Drugs", f"{n_ranked:,}")
+c2.metric("Full Graph Nodes", f"{data['graph_nodes']:,}")
+c3.metric("Co-Occurrence Edges", f"{data['graph_edges']:,}")
+c4.metric("Median Avg Report Size", f"{data['median_comp']:.2f} drugs")
 
 st.divider()
 
@@ -275,36 +214,59 @@ selected = st.selectbox("Search or select a drug", options=drug_list, index=0)
 row = metrics_df.loc[metrics_df["Drug"] == selected].iloc[0]
 
 st.subheader(selected)
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Bridge Rank", f"#{int(row['Rank'])} / {n_nodes}")
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Bridge Rank", f"#{int(row['Rank'])} / {n_ranked:,}")
 m2.metric("Bridge Score", f"{row['Bridge Score']:.4f}")
-m3.metric("Degree", int(row["Degree"]))
-m4.metric("Local Triangles", int(row["Triangles"]))
+m3.metric("Degree (X[:, 0])", f"{row['Degree (X[:, 0])']:.4f}")
+m4.metric("Triangles (clip X[:, 3])", f"{row['Triangles (X[:, 3])']:.4f}")
+avg_sz = f"{row['Avg Report Size']:.2f}" if pd.notna(row["Avg Report Size"]) else "N/A"
+m5.metric("Polypharmacy Group", f"{row['Polypharmacy Group']} ({avg_sz})")
 
 left, right = st.columns(2)
 with left:
-    st.markdown("**Top Co-Reported Drugs**")
+    st.markdown("**Top Co-Reported Drugs (Full Graph)**")
     nbr_df = pd.DataFrame(neighbors_map.get(selected, []))
     if not nbr_df.empty:
-        st.dataframe(nbr_df, hide_index=True)
+        st.dataframe(nbr_df, hide_index=True, width="stretch")
     else:
         st.write("No co-reported neighbors found.")
 
 with right:
-    st.markdown("**Top 15 Bridge Drugs (`degree / (triangles + 1)`)**")
+    st.markdown("**Top 15 Bridge Drugs (`X[:, 0] / (clip(X[:, 3], 0) + 1)`)**")
     top15 = metrics_df.head(15)
-    st.bar_chart(top15.set_index("Drug")["Bridge Score"])
+    st.bar_chart(
+        top15,
+        x="Drug",
+        y="Bridge Score",
+        horizontal=True,
+        sort="-Bridge Score",
+        height=440,
+        alt="Top 15 bridge drugs ranked by Bridge Score",
+    )
 
 st.subheader("Full Cohort Rankings")
-search = st.text_input(
-    "Filter drugs by name", placeholder="e.g., PEPCID, WELLBUTRIN, VITAMIN D"
-)
-filtered = (
-    metrics_df[metrics_df["Drug"].str.contains(search.strip().upper(), na=False)]
-    if search.strip()
-    else metrics_df
-)
-st.dataframe(filtered, hide_index=True)
+f1, f2 = st.columns([3, 1])
+with f1:
+    search = st.text_input(
+        "Filter drugs by name",
+        placeholder="e.g., PEPCID, WELLBUTRIN, CALCIUM, TAMIFLU",
+    )
+with f2:
+    group_filter = st.selectbox(
+        "Polypharmacy group",
+        options=["All", "Simple", "Complex"],
+        index=0,
+    )
+
+filtered = metrics_df
+if group_filter != "All":
+    filtered = filtered[filtered["Polypharmacy Group"] == group_filter]
+if search.strip():
+    filtered = filtered[
+        filtered["Drug"].str.contains(search.strip().upper(), na=False, regex=False)
+    ]
+
+st.dataframe(filtered, hide_index=True, width="stretch")
 
 st.caption(
     "Source code and methodology: https://github.com/avinashb854/fda-sts-project"
